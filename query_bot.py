@@ -43,6 +43,12 @@ def load_env():
 
 
 HELP = (
+    "🧭 한곳에서 묻기\n"
+    "/오늘 — 어제 저녁 이후 온 글을 방별로 한눈에\n"
+    "/보유 — 내 종목 하루 한 장(종가·수급·공매도·공시·뉴스·일정)\n"
+    "/종목 삼성전자 — 한 종목 조회 + 최근 7일 알림에 나온 글\n"
+    "/일정 — 내 종목의 풀리는 물량 + 반도체 주간 캘린더\n"
+    "\n"
     "📊 증시데이터 조회 명령\n"
     "/13f 버크셔 — 펀드명 일부로 최근 분기 13F 요약\n"
     "/펀드목록 — 조회 가능한 펀드\n"
@@ -100,17 +106,42 @@ def summarize_fund(fund):
     return "\n".join(lines)
 
 
+CODEX_DIR = Path(os.environ.get("CODEX_DIR", str(Path.home() / "codex")))
+
+
+def assistant(sub, args):
+    """통합 비서 명령(/오늘 /보유 /종목 /일정)의 답글 — (글, 'HTML'). 만들기는 CODEX 쪽 스크립트가 한다."""
+    try:
+        r = subprocess.run([VENV_PY, "assistant_reply.py", sub, *args], cwd=str(CODEX_DIR),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=150)
+        out = (r.stdout or "").strip()
+        return (out, "HTML") if out else "답을 만들지 못했습니다. 잠시 뒤 다시 보내 주세요."
+    except subprocess.TimeoutExpired:
+        return "자료를 받는 데 시간이 너무 걸립니다. 잠시 뒤 다시 보내 주세요."
+    except Exception as e:
+        return f"조회 오류: {type(e).__name__}"
+
+
 def handle(text):
     parts = text.strip().split()
     if not parts:
         return None
     cmd = parts[0].lstrip("/").lower()
+    cmd = cmd.split("@")[0]          # '/today@marketdata_0796_bot' 꼴
     # 텔레그램 메뉴 버튼용 영문 별칭 (메뉴 등록은 영문만 허용)
     cmd = {"f13": "13f", "funds": "펀드목록", "trade": "수출",
-           "signal": "신호", "signals": "신호"}.get(cmd, cmd)
+           "signal": "신호", "signals": "신호",
+           "today": "오늘", "my": "보유", "stock": "종목", "cal": "일정"}.get(cmd, cmd)
 
     if cmd in ("start", "도움말", "help"):
         return HELP
+
+    # 11/16 통합 비서 명령 — 답은 CODEX의 assistant_reply.py 가 만든다(HTML)
+    if cmd in ("오늘", "보유", "종목", "일정"):
+        sub = {"오늘": "today", "보유": "my", "종목": "stock", "일정": "cal"}[cmd]
+        if sub == "stock" and len(parts) < 2:
+            return "형식: /종목 삼성전자 (이름 일부나 종목코드 6자리)"
+        return assistant(sub, parts[1:] if sub == "stock" else [])
 
     if cmd == "펀드목록":
         return "조회 가능한 펀드:\n" + "\n".join(
@@ -182,6 +213,68 @@ def handle(text):
     return None
 
 
+SCRAP_LEDGER = Path(os.environ.get("SCRAP_LEDGER", str(Path.home() / "bots" / "scrap_ledger.jsonl")))
+REACTION_LEDGER = Path(os.environ.get("REACTION_LEDGER", str(Path.home() / "bots" / "reactions.jsonl")))
+
+
+def _append(path, row):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as e:      # 기록 실패가 대화봇을 멈추면 안 된다
+        print(f"[warn] 기록 실패 {path.name}: {type(e).__name__}")
+
+
+def scrap_row(post, edited=False):
+    """스크랩방 글 하나 → 장부 한 줄(본문 앞부분·출처 채널·링크). 주간 요약(CODEX scrap_weekly.py)의 재료."""
+    text = post.get("text") or post.get("caption") or ""
+    ents = post.get("entities") or post.get("caption_entities") or []
+    urls = [e["url"] for e in ents if e.get("type") == "text_link" and e.get("url")]
+    for e in ents:
+        if e.get("type") == "url":
+            urls.append(text.encode("utf-16-le")[e["offset"] * 2:(e["offset"] + e["length"]) * 2].decode("utf-16-le", "ignore"))
+    origin = post.get("forward_origin") or {}
+    chat = origin.get("chat") or post.get("forward_from_chat") or {}
+    source = chat.get("title") or origin.get("sender_user_name") or (origin.get("sender_user") or {}).get("first_name") or ""
+    media = next((k for k in ("photo", "video", "document", "animation", "audio", "voice") if post.get(k)), "")
+    return {"id": post.get("message_id"), "date": post.get("date"), "edited": bool(edited), "text": text[:3000],
+            "source": source, "source_user": chat.get("username") or "", "urls": urls[:8], "media": media,
+            "group": post.get("media_group_id") or ""}
+
+
+def record_scrap(post, edited=False):
+    if str((post.get("chat") or {}).get("id")) != os.environ.get("SCRAP_CHAT_ID", "-1001194670353"):
+        return
+    _append(SCRAP_LEDGER, scrap_row(post, edited))
+
+
+def record_reaction(rc):
+    """채널 글의 반응 수(익명 집계) → 장부. 같은 글의 최신 줄이 지금 값이다."""
+    counts = {}
+    for item in rc.get("reactions") or []:
+        kind = item.get("type") or {}
+        key = kind.get("emoji") or kind.get("custom_emoji_id") or kind.get("type") or "?"
+        counts[key] = item.get("total_count", 0)
+    _append(REACTION_LEDGER, {"chat": (rc.get("chat") or {}).get("id"), "message_id": rc.get("message_id"),
+                              "date": rc.get("date"), "reactions": counts})
+
+
+def send_reply(api, chat_id, reply):
+    """답글 발송. reply 가 (글, 'HTML') 꼴이면 꾸밈 글로 보내고, 텔레그램이 꾸밈을 거절하면 태그를 벗겨 다시 보낸다."""
+    import html as _html
+    import re as _re
+    text, mode = reply if isinstance(reply, tuple) else (reply, None)
+    payload = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
+    if mode:
+        payload["parse_mode"] = mode
+    r = requests.post(f"{api}/sendMessage", json=payload, timeout=20)
+    if mode and r.status_code == 400:
+        payload.pop("parse_mode")
+        payload["text"] = _html.unescape(_re.sub(r"<[^>]+>", "", text))[:4000]
+        requests.post(f"{api}/sendMessage", json=payload, timeout=20)
+
+
 def main():
     load_env()
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -191,13 +284,22 @@ def main():
     api = f"https://api.telegram.org/bot{token}"
     offset = 0
     print("query_bot 시작")
+    # 11/16: 대화 명령 말고도 ① 스크랩방에 올라온 글(주간 요약용) ② 채널 글의 반응 수(👍·👎 집계용)를 받는다
+    wanted = json.dumps(["message", "channel_post", "edited_channel_post", "message_reaction_count"])
     while True:
         try:
             r = requests.get(f"{api}/getUpdates",
-                             params={"offset": offset, "timeout": 50},
+                             params={"offset": offset, "timeout": 50, "allowed_updates": wanted},
                              timeout=60).json()
             for u in r.get("result", []):
                 offset = u["update_id"] + 1
+                post = u.get("channel_post") or u.get("edited_channel_post")
+                if post:
+                    record_scrap(post, edited="edited_channel_post" in u)
+                    continue
+                if u.get("message_reaction_count"):
+                    record_reaction(u["message_reaction_count"])
+                    continue
                 msg = u.get("message") or {}
                 chat_id = str((msg.get("chat") or {}).get("id", ""))
                 text = msg.get("text", "")
@@ -205,9 +307,7 @@ def main():
                     continue
                 reply = handle(text)
                 if reply:
-                    requests.post(f"{api}/sendMessage",
-                                  json={"chat_id": chat_id, "text": reply[:4000]},
-                                  timeout=20)
+                    send_reply(api, chat_id, reply)
         except Exception as e:
             print(f"[warn] {e}")
             time.sleep(10)
