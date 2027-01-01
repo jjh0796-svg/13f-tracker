@@ -6,6 +6,7 @@
   /13f 버크셔        — 펀드명 일부로 최근 분기 13F 요약 조회
   /펀드목록          — 조회 가능한 펀드 12곳
   /수출             — 최신 수출입 잠정치 메시지 재조회 (trade-pulse 실행, ~15초)
+  /회사 리벨리온     — 비상장사 투자·기관 보유·상장 준비, 상장사 메자닌 (~/secondary/scripts/deal_board.py)
   /도움말
 
 - 데이터: 서버의 13f-tracker clone(data/*.csv, 조회 전 git pull로 최신화)
@@ -48,6 +49,7 @@ HELP = (
     "/보유 — 내 종목 하루 한 장(종가·수급·공매도·공시·뉴스·일정)\n"
     "/종목 삼성전자 — 한 종목 조회 + 최근 7일 알림에 나온 글\n"
     "/일정 — 내 종목의 풀리는 물량 + 반도체 주간 캘린더\n"
+    "/회사 리벨리온 — 비상장사의 투자·기관 보유·상장 준비, 상장사면 전환사채 조건·상환 압박\n"
     "\n"
     "📊 증시데이터 조회 명령\n"
     "/13f 버크셔 — 펀드명 일부로 최근 분기 13F 요약\n"
@@ -122,6 +124,19 @@ def assistant(sub, args):
         return f"조회 오류: {type(e).__name__}"
 
 
+def company(args):
+    """비상장 회사 조회의 답글 — (글, 'HTML')."""
+    try:
+        r = subprocess.run([VENV_PY, "-X", "utf8", "deal_board.py", "--card=" + " ".join(args)[:60]], cwd=str(Path.home() / "secondary" / "scripts"),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        out = (r.stdout or "").strip()
+        return (out, "HTML") if out else "답을 만들지 못했습니다. 잠시 뒤 다시 보내 주세요."
+    except subprocess.TimeoutExpired:
+        return "자료를 읽는 데 시간이 너무 걸립니다. 잠시 뒤 다시 보내 주세요."
+    except Exception as e:
+        return f"조회 오류: {type(e).__name__}"
+
+
 def handle(text):
     parts = text.strip().split()
     if not parts:
@@ -131,7 +146,7 @@ def handle(text):
     # 텔레그램 메뉴 버튼용 영문 별칭 (메뉴 등록은 영문만 허용)
     cmd = {"f13": "13f", "funds": "펀드목록", "trade": "수출",
            "signal": "신호", "signals": "신호",
-           "today": "오늘", "my": "보유", "stock": "종목", "cal": "일정"}.get(cmd, cmd)
+           "today": "오늘", "my": "보유", "stock": "종목", "cal": "일정", "company": "회사"}.get(cmd, cmd)
 
     if cmd in ("start", "도움말", "help"):
         return HELP
@@ -142,6 +157,12 @@ def handle(text):
         if sub == "stock" and len(parts) < 2:
             return "형식: /종목 삼성전자 (이름 일부나 종목코드 6자리)"
         return assistant(sub, parts[1:] if sub == "stock" else [])
+
+    # 2027-01-02 비상장 회사 한 장 — 답은 ~/secondary/scripts/deal_board.py 가 만든다(HTML)
+    if cmd == "회사":
+        if len(parts) < 2:
+            return "형식: /회사 리벨리온 (이름 일부도 됩니다)"
+        return company(parts[1:])
 
     if cmd == "펀드목록":
         return "조회 가능한 펀드:\n" + "\n".join(
